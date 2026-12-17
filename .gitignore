@@ -1,0 +1,23 @@
+# Large checkpoints & datasets
+*.pth
+*.pt
+*.ckpt
+*.bin
+*.safetensors
+*.tar
+*.zip
+runs/
+data/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ipynb_checkpoints/
+
+# OS & logs
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
