@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""CIFAR-100-LT and CIFAR-10-LT training and evaluation entry point for EA-ICT."""
+"""CIFAR-100-LT and CIFAR-10-LT training and evaluation entry point for EA-ICT
+(strictly following Algorithm 1 and Eqs. 2-16 of the paper)."""
 
 import argparse
 import json
@@ -11,13 +12,19 @@ import random
 import time
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 import torchvision.transforms as T
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
-from ea_ict import build_covariance_transfer, ea_ict_logit_loss, extract_class_statistics
-from models import NormedLinear, NormFeatLinearHead, ResNet32
+from ea_ict import (
+    build_covariance_transfer,
+    ea_ict_logit_loss,
+    effective_number_weights,
+    extract_class_statistics,
+)
+from models import ResNet32
 
 CIFAR_STATS = {
     "cifar10": ((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)),
@@ -53,15 +60,7 @@ def build_transforms(cifar_version: str):
     mean, std = CIFAR_STATS[cifar_version]
     norm = T.Normalize(mean, std)
     t_eval = T.Compose([T.ToTensor(), norm])
-    t_ra = T.Compose([
-        T.RandomCrop(32, padding=4),
-        T.RandomHorizontalFlip(),
-        T.RandAugment(num_ops=2, magnitude=9),
-        T.ToTensor(),
-        norm,
-        Cutout(16),
-    ])
-    t_aa = T.Compose([
+    t_train = T.Compose([
         T.RandomCrop(32, padding=4),
         T.RandomHorizontalFlip(),
         T.AutoAugment(T.AutoAugmentPolicy.CIFAR10),
@@ -69,7 +68,7 @@ def build_transforms(cifar_version: str):
         norm,
         Cutout(16),
     ])
-    return t_ra, t_aa, t_eval
+    return t_train, t_eval
 
 
 def unpickle(path: str):
@@ -109,7 +108,7 @@ def load_local_cifar_lt(data_root: str, cifar_version: str):
     return (tr_imgs, tr_lbls, counts), (te_imgs, te_lbls)
 
 
-class SingleViewDataset(Dataset):
+class MemoryCIFARSubset(Dataset):
     def __init__(self, images: np.ndarray, labels: list[int], transform):
         self.images = images
         self.labels = labels
@@ -122,36 +121,10 @@ class SingleViewDataset(Dataset):
         return self.transform(Image.fromarray(self.images[idx])), self.labels[idx]
 
 
-class TwoViewDataset(Dataset):
-    def __init__(self, images: np.ndarray, labels: list[int], t1, t2):
-        self.images = images
-        self.labels = labels
-        self.t1 = t1
-        self.t2 = t2
-
-    def __len__(self):
-        return len(self.labels)
-
-    def __getitem__(self, idx):
-        img = Image.fromarray(self.images[idx])
-        return self.t1(img), self.t2(img), self.labels[idx]
-
-
-def cutmix_or_mixup(images, labels, mixup_alpha: float = 0.5, cutmix_alpha: float = 1.0, prob: float = 0.5):
-    if np.random.rand() < prob:
-        lam = float(np.random.beta(cutmix_alpha, cutmix_alpha))
-        order = torch.randperm(len(images), device=images.device)
-        _, _, h, w = images.shape
-        cut_rat = math.sqrt(1.0 - lam)
-        cw, ch = int(w * cut_rat), int(h * cut_rat)
-        cx, cy = int(np.random.randint(w)), int(np.random.randint(h))
-        x1, y1 = max(0, cx - cw // 2), max(0, cy - ch // 2)
-        x2, y2 = min(w, cx + cw // 2), min(h, cy + ch // 2)
-        mixed = images.clone()
-        mixed[:, :, y1:y2, x1:x2] = images[order, :, y1:y2, x1:x2]
-        lam = 1.0 - ((x2 - x1) * (y2 - y1) / float(w * h))
-        return mixed, labels, labels[order], lam
-    lam = float(np.random.beta(mixup_alpha, mixup_alpha))
+def mixup_batch(images, labels, alpha: float):
+    if alpha <= 0.0:
+        return images, labels, labels, 1.0
+    lam = float(np.random.beta(alpha, alpha))
     order = torch.randperm(len(images), device=images.device)
     return lam * images + (1.0 - lam) * images[order], labels, labels[order], lam
 
@@ -201,9 +174,11 @@ def main():
     parser.add_argument("--output", required=True, help="Output directory for checkpoints and metrics")
     parser.add_argument("--config", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs", "main_hyperparams.json"))
     parser.add_argument("--stage1-ckpt", default=None, help="Optional pretrained Stage-1 checkpoint to skip Stage 1")
+    parser.add_argument("--workers", type=int, default=None, help="DataLoader worker processes (default: 4)")
     args = parser.parse_args()
 
     cfg = load_setting_config(args.setting, args.config)
+    workers = int(args.workers if args.workers is not None else cfg.get("workers", 4))
     os.makedirs(args.output, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -211,36 +186,32 @@ def main():
     num_classes = int(cfg["classes"])
     (tr_i, tr_l, counts), (te_i, te_l) = load_local_cifar_lt(args.data_root, cifar_ver)
     n_min = int(round(cfg["n_min_ratio"] * max(counts)))
-    t_ra, t_aa, t_eval = build_transforms(cifar_ver)
+    t_train, t_eval = build_transforms(cifar_ver)
 
-    tr_2v_ds = TwoViewDataset(tr_i, tr_l, t_ra, t_aa)
-    tr_s2_ds = SingleViewDataset(tr_i, tr_l, t_ra)
-    tr_eval_loader = DataLoader(SingleViewDataset(tr_i, tr_l, t_eval), batch_size=256, shuffle=False, pin_memory=True)
-    te_loader = DataLoader(SingleViewDataset(te_i, te_l, t_eval), batch_size=256, shuffle=False, pin_memory=True)
+    tr_ds = MemoryCIFARSubset(tr_i, tr_l, t_train)
+    tr_eval_loader = DataLoader(MemoryCIFARSubset(tr_i, tr_l, t_eval), batch_size=256, shuffle=False, pin_memory=True)
+    te_loader = DataLoader(MemoryCIFARSubset(te_i, te_l, t_eval), batch_size=256, shuffle=False, pin_memory=True)
 
-    prior = torch.tensor(counts, dtype=torch.float32, device=device)
-    log_prior = (prior / prior.sum()).clamp_min(1e-12).log()
-    scale = float(cfg["head_scale"])
-
+    set_seed(int(cfg["seed"]))
     encoder = ResNet32().to(device)
-    s1_head = NormedLinear(encoder.feat_dim, num_classes, scale=scale).to(device)
+    head = nn.Linear(encoder.feat_dim, num_classes).to(device)
     t0 = time.time()
 
-    # --- Stage 1 ---
+    # --- Stage 1: Single-view instance-balanced Cross-Entropy (Algorithm 1, Step 2.1) ---
     s1_ckpt_path = args.stage1_ckpt or os.path.join(args.output, "stage1.pth")
     if args.stage1_ckpt is not None and os.path.isfile(args.stage1_ckpt):
         ck = torch.load(args.stage1_ckpt, map_location=device, weights_only=False)
         encoder.load_state_dict(ck["encoder"])
-        s1_head.load_state_dict(ck["head"])
+        head.load_state_dict(ck["head"])
     else:
-        set_seed(int(cfg["seed"]))
         opt1 = torch.optim.SGD(
-            [{"params": encoder.parameters(), "lr": cfg["s1_lr"]}, {"params": s1_head.parameters(), "lr": cfg["s1_lr"]}],
+            [{"params": encoder.parameters(), "lr": cfg["s1_lr"]}, {"params": head.parameters(), "lr": cfg["s1_lr"]}],
             momentum=cfg["s1_momentum"], weight_decay=cfg["s1_weight_decay"],
         )
-        scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+        scaler1 = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
         tr_loader1 = DataLoader(
-            tr_2v_ds, batch_size=cfg["batch_size"], shuffle=True, pin_memory=True,
+            tr_ds, batch_size=int(cfg["s1_batch_size"]), shuffle=True, num_workers=workers,
+            pin_memory=True, persistent_workers=(workers > 0),
             generator=torch.Generator().manual_seed(int(cfg["seed"])),
         )
         s1_epochs = int(cfg["s1_epochs"])
@@ -250,33 +221,25 @@ def main():
             for pg in opt1.param_groups:
                 pg["lr"] = lr_now
             encoder.train()
-            s1_head.train()
-            use_mix = (ep <= s1_epochs - int(cfg["s1_mix_off_last"]))
-            for v1, v2, lbls in tr_loader1:
-                v1, v2 = v1.to(device, non_blocking=True), v2.to(device, non_blocking=True)
+            head.train()
+            use_mix = float(cfg["s1_mixup_alpha"]) if ep <= s1_epochs - int(cfg["s1_mix_off_last"]) else 0.0
+            for imgs, lbls in tr_loader1:
+                imgs = imgs.to(device, non_blocking=True)
                 lbls = torch.as_tensor(lbls, device=device, dtype=torch.long)
-                v1_m, ya, yb, lam_m = (
-                    cutmix_or_mixup(v1, lbls, cfg["s1_mixup_alpha"], cfg["s1_cutmix_alpha"]) if use_mix else (v1, lbls, lbls, 1.0)
-                )
+                imgs_m, ya, yb, lam_m = mixup_batch(imgs, lbls, use_mix)
                 opt1.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
-                    l1, l2 = s1_head(encoder(torch.cat([v1_m, v2], dim=0))).chunk(2, dim=0)
-                    l1_adj = l1 + float(cfg["s1_tau_view1"]) * log_prior.unsqueeze(0)
-                    l2_adj = l2 + float(cfg["s1_tau_view2"]) * log_prior.unsqueeze(0)
-                    loss = 0.5 * (
-                        lam_m * F.cross_entropy(l1_adj, ya)
-                        + (1.0 - lam_m) * F.cross_entropy(l1_adj, yb)
-                        + F.cross_entropy(l2_adj, lbls)
-                    )
-                scaler.scale(loss).backward()
-                scaler.step(opt1)
-                scaler.update()
-        torch.save({"encoder": encoder.state_dict(), "head": s1_head.state_dict(), "epoch": s1_epochs}, s1_ckpt_path)
+                    logits = head(encoder(imgs_m))
+                    loss = lam_m * F.cross_entropy(logits, ya) + (1.0 - lam_m) * F.cross_entropy(logits, yb)
+                scaler1.scale(loss).backward()
+                scaler1.step(opt1)
+                scaler1.update()
+        torch.save({"encoder": encoder.state_dict(), "head": head.state_dict(), "epoch": s1_epochs}, s1_ckpt_path)
 
-    s1_metrics = evaluate(encoder, s1_head, te_loader, num_classes, device)
+    s1_metrics = evaluate(encoder, head, te_loader, num_classes, device)
 
-    # --- Stage 2: Frozen-backbone EA-ICT ---
-    means, factors, u_vec = extract_class_statistics(encoder, s1_head, tr_eval_loader, num_classes, int(cfg["cov_rank"]), device)
+    # --- Stage 2: Entropy-Adaptive Implicit Covariance Transfer (Algorithm 1, Steps 3-4) ---
+    means, factors, u_vec = extract_class_statistics(encoder, head, tr_eval_loader, num_classes, int(cfg["cov_rank"]), device)
     mean_shift, factors_use, n_ref, eff_k = build_covariance_transfer(
         means, factors, counts, n_min=n_min, cov_k=int(cfg["k"]), lambda_tr=float(cfg["lambda_tr"]), rank=int(cfg["cov_rank"])
     )
@@ -284,40 +247,40 @@ def main():
     factors_use = factors_use.to(device)
     u_vec = u_vec.to(device)
 
-    for p in encoder.parameters():
-        p.requires_grad_(False)
-    encoder.eval()
-
     set_seed(int(cfg["seed"]))
-    head = NormFeatLinearHead(encoder.feat_dim, num_classes).to(device)
-    with torch.no_grad():
-        head.weight.copy_(scale * F.normalize(s1_head.weight, dim=1))
-        head.bias.zero_()
-
     beta_by_class = float(cfg["beta"]) * (1.0 + float(cfg["gamma"]) * u_vec)
-    opt2 = torch.optim.SGD(head.parameters(), lr=cfg["s2_lr_head"], momentum=cfg["s2_momentum"], weight_decay=cfg["s2_weight_decay"])
+    cls_weights = effective_number_weights(counts, float(cfg["eta"]), device)
+    opt2 = torch.optim.SGD(
+        [{"params": encoder.parameters(), "lr": cfg["s2_lr_backbone"]}, {"params": head.parameters(), "lr": cfg["s2_lr_head"]}],
+        momentum=cfg["s2_momentum"], weight_decay=cfg["s2_weight_decay"],
+    )
     s2_epochs = int(cfg["s2_epochs"])
     sched2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt2, s2_epochs)
+    scaler2 = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     tr_loader2 = DataLoader(
-        tr_s2_ds, batch_size=cfg["batch_size"], shuffle=True, pin_memory=True,
+        tr_ds, batch_size=int(cfg["s2_batch_size"]), shuffle=True, num_workers=workers,
+        pin_memory=True, persistent_workers=(workers > 0),
         generator=torch.Generator().manual_seed(int(cfg["seed"]) + 100),
     )
 
     for ep in range(1, s2_epochs + 1):
+        encoder.train()
         head.train()
-        decay = max(float(cfg["decay_floor"]), 1.0 - ep / s2_epochs)
+        decay = 1.0 - ep / s2_epochs
         for imgs, lbls in tr_loader2:
             imgs = imgs.to(device, non_blocking=True)
             lbls = torch.as_tensor(lbls, device=device, dtype=torch.long)
-            with torch.no_grad():
-                feats_n = F.normalize(encoder(imgs).float(), dim=1)
             opt2.zero_grad(set_to_none=True)
-            loss = ea_ict_logit_loss(
-                feats_n, lbls, head, mean_shift, factors_use, beta_by_class, log_prior,
-                alpha=float(cfg["alpha"]), tau=float(cfg["tau"]), decay=decay, scale=scale,
-            )
-            loss.backward()
-            opt2.step()
+            with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
+                feats = encoder(imgs)
+            with torch.amp.autocast("cuda", enabled=False):
+                loss = ea_ict_logit_loss(
+                    feats.float(), lbls, head, mean_shift, factors_use,
+                    beta_by_class, cls_weights, alpha=float(cfg["alpha"]), decay=decay,
+                )
+            scaler2.scale(loss).backward()
+            scaler2.step(opt2)
+            scaler2.update()
         sched2.step()
 
     s2_metrics = evaluate(encoder, head, te_loader, num_classes, device)
@@ -332,7 +295,7 @@ def main():
         "alpha": cfg["alpha"],
         "beta": cfg["beta"],
         "gamma": cfg["gamma"],
-        "tau": cfg["tau"],
+        "eta": cfg["eta"],
         "stage1": s1_metrics,
         "stage2": s2_metrics,
         "total_sec": round(time.time() - t0, 1),

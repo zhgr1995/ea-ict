@@ -1,5 +1,6 @@
-"""Core EA-ICT components: class statistics extraction, reference retrieval,
-implicit covariance transfer, and closed-form logit correction loss."""
+"""Core EA-ICT algorithm (Algorithm 1, Eqs. 2-16): class statistics extraction,
+hard-threshold reference retrieval, additive covariance transfer, and closed-form
+effective-number-weighted cross-entropy loss."""
 
 import math
 import torch
@@ -8,17 +9,16 @@ import torch.nn.functional as F
 
 @torch.no_grad()
 def extract_class_statistics(encoder, head, loader, num_classes: int, rank: int, device):
-    """Extract normalized class means, exact SVD covariance factors, and normalized class entropies."""
+    """Extract Stage-1 empirical class means, rank-r covariance factors, and normalized class entropies (Eqs. 2-6)."""
     encoder.eval()
     head.eval()
     fs, ys, ents = [], [], []
     for imgs, lbls in loader:
         imgs = imgs.to(device, non_blocking=True)
         feats = encoder(imgs).float()
-        feats_n = F.normalize(feats, dim=1)
         probs = head(feats).float().softmax(1)
         ent = -(probs * probs.clamp_min(1e-12).log()).sum(1)
-        fs.append(feats_n.cpu())
+        fs.append(feats.cpu())
         ys.append(torch.as_tensor(lbls, dtype=torch.long))
         ents.append(ent.cpu())
 
@@ -51,8 +51,8 @@ def build_covariance_transfer(
     lambda_tr: float = 1.0,
     rank: int = 64,
 ):
-    """Retrieve k nearest reference classes (n_c >= n_min) by mean+trace distance and
-    construct continuous-shrinkage mean shifts and transferred covariance square-root factors."""
+    """Hard-threshold reference retrieval (n_h >= n_min) and additive covariance transfer
+    for covariance-scarce classes (n_c < n_min), with mu_r=0 and Sigma_u=Sigma_c for c in R (Eqs. 7-9)."""
     cnt_t = torch.tensor(counts, dtype=torch.long)
     refs = (cnt_t >= n_min).nonzero(as_tuple=False).flatten()
     if len(refs) == 0:
@@ -66,15 +66,15 @@ def build_covariance_transfer(
     weights = torch.softmax(-vals, dim=1)
     ref_mean = torch.einsum("ck,ckd->cd", weights, means[sel])
 
-    shrink = (float(n_min) / (cnt_t.float() + float(n_min))).unsqueeze(1)
-    mean_shift = shrink * (ref_mean - means)
+    sparse = cnt_t < n_min
+    mean_shift = torch.zeros_like(means)
+    mean_shift[sparse] = ref_mean[sparse] - means[sparse]
     factors_use = factors.clone()
 
-    for c in range(len(counts)):
-        sc = float(shrink[c].item())
-        pieces = [factors[c] * math.sqrt(max(0.0, 1.0 - sc))]
+    for c in sparse.nonzero(as_tuple=False).flatten().tolist():
+        pieces = [factors[c]]
         for j in range(k):
-            pieces.append(factors[sel[c, j]] * math.sqrt(sc * float(weights[c, j].item())))
+            pieces.append(factors[sel[c, j]] * weights[c, j].sqrt())
         U, S, _ = torch.linalg.svd(torch.cat(pieces, dim=1), full_matrices=False)
         q = min(rank, len(S))
         factors_use[c].zero_()
@@ -83,31 +83,34 @@ def build_covariance_transfer(
     return mean_shift, factors_use, int(len(refs)), int(k)
 
 
+def effective_number_weights(counts: list[int], eta: float, device):
+    """Effective-number class weights rho_c proportional to (1 - eta) / (1 - eta^{n_c}) (Eq. 16)."""
+    if eta <= 0.0:
+        return torch.ones(len(counts), dtype=torch.float32, device=device)
+    c = torch.as_tensor(counts, dtype=torch.float32, device=device)
+    w = (1.0 - eta) / (1.0 - torch.pow(eta, c)).clamp_min(1e-12)
+    return w / w.mean()
+
+
 def ea_ict_logit_loss(
-    feats_n: torch.Tensor,
+    feats: torch.Tensor,
     labels: torch.Tensor,
     head,
     mean_shift: torch.Tensor,
     factors_use: torch.Tensor,
     beta_by_class: torch.Tensor,
-    log_prior: torch.Tensor,
+    cls_weights: torch.Tensor,
     alpha: float,
-    tau: float,
     decay: float,
-    scale: float = 20.0,
 ):
-    """Closed-form EA-ICT augmented logit cross-entropy loss with norm-invariant covariance term."""
+    """Closed-form augmented logit objective with effective-number-weighted cross-entropy (Eqs. 12-16)."""
+    logits = head(feats)
     W = head.weight
-    logits = F.linear(feats_n, W, head.bias)
-    diff = W.unsqueeze(0) - W[labels].unsqueeze(1)
+    wy = W[labels]
+    diff = W.unsqueeze(0) - wy.unsqueeze(1)
     m_term = torch.einsum("bcd,bd->bc", diff, mean_shift[labels])
     proj = torch.einsum("bcd,bdr->bcr", diff, factors_use[labels])
-    v_term = scale * (proj.square().sum(2) / diff.square().sum(2).clamp_min(1e-6))
+    v_term = proj.square().sum(2)
 
-    aug_logits = (
-        logits
-        + alpha * decay * m_term
-        + 0.5 * beta_by_class[labels, None] * decay * v_term
-        + tau * (log_prior.unsqueeze(0) - log_prior[labels].unsqueeze(1))
-    )
-    return F.cross_entropy(aug_logits, labels)
+    aug_logits = logits + alpha * decay * m_term + 0.5 * beta_by_class[labels, None] * decay * v_term
+    return F.cross_entropy(aug_logits, labels, weight=cls_weights)

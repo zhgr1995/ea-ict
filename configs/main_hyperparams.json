@@ -4,27 +4,23 @@
     "feat_dim": 64,
     "s1_epochs": 200,
     "s2_epochs": 30,
-    "batch_size": 64,
+    "s1_batch_size": 64,
+    "s2_batch_size": 128,
     "s1_lr": 0.1,
     "s1_warmup_epochs": 5,
     "s1_weight_decay": 0.0005,
     "s1_momentum": 0.9,
-    "s1_tau_view1": 0.5,
-    "s1_tau_view2": 1.0,
-    "s1_mixup_alpha": 0.5,
-    "s1_cutmix_alpha": 1.0,
+    "s1_mixup_alpha": 0.2,
     "s1_mix_off_last": 15,
-    "s2_lr_backbone": 0.0,
-    "s2_lr_head": 0.05,
-    "s2_weight_decay": 0.0001,
+    "s2_lr_backbone": 0.0001,
+    "s2_weight_decay": 0.0005,
     "s2_momentum": 0.9,
     "n_min_ratio": 0.4,
     "cov_rank": 64,
     "lambda_tr": 1.0,
-    "beta": 0.5,
+    "alpha": 0.1,
     "gamma": 0.5,
-    "decay_floor": 0.2,
-    "head_scale": 20.0,
+    "workers": 4,
     "seed": 42
   },
   "cifar": {
@@ -35,10 +31,11 @@
       "imbalance_factor": 100,
       "n_min": 200,
       "k": 5,
-      "alpha": 0.2,
-      "beta": 0.5,
+      "alpha": 0.1,
+      "beta": 0.2,
       "gamma": 0.5,
-      "tau": 1.1
+      "eta": 0.9999,
+      "s2_lr_head": 0.1
     },
     "c100_if50": {
       "dataset": "CIFAR-100-LT",
@@ -47,10 +44,11 @@
       "imbalance_factor": 50,
       "n_min": 200,
       "k": 5,
-      "alpha": 0.2,
-      "beta": 0.5,
+      "alpha": 0.1,
+      "beta": 0.2,
       "gamma": 0.5,
-      "tau": 1.1
+      "eta": 0.9999,
+      "s2_lr_head": 0.1
     },
     "c100_if10": {
       "dataset": "CIFAR-100-LT",
@@ -59,10 +57,11 @@
       "imbalance_factor": 10,
       "n_min": 200,
       "k": 5,
-      "alpha": 0.2,
-      "beta": 0.5,
+      "alpha": 0.1,
+      "beta": 0.2,
       "gamma": 0.5,
-      "tau": 1.1
+      "eta": 0.9999,
+      "s2_lr_head": 0.1
     },
     "c10_if100": {
       "dataset": "CIFAR-10-LT",
@@ -74,7 +73,8 @@
       "alpha": 0.1,
       "beta": 0.5,
       "gamma": 0.5,
-      "tau": 1.4
+      "eta": 0.99999,
+      "s2_lr_head": 0.05
     },
     "c10_if50": {
       "dataset": "CIFAR-10-LT",
@@ -86,7 +86,8 @@
       "alpha": 0.1,
       "beta": 0.5,
       "gamma": 0.5,
-      "tau": 1.4
+      "eta": 0.99999,
+      "s2_lr_head": 0.05
     },
     "c10_if10": {
       "dataset": "CIFAR-10-LT",
@@ -98,7 +99,8 @@
       "alpha": 0.1,
       "beta": 0.5,
       "gamma": 0.5,
-      "tau": 1.4
+      "eta": 0.99999,
+      "s2_lr_head": 0.05
     }
   }
 }

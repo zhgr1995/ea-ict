@@ -1,7 +1,5 @@
-"""ResNet-32 (Option-A) backbone and single-branch linear heads for CIFAR-LT."""
+"""ResNet-32 (Option-A) backbone and standard linear classifier for CIFAR-LT."""
 
-import math
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -63,29 +61,3 @@ class ResNet32(nn.Module):
         out = F.relu(self.bn1(self.conv1(x)))
         out = self.layer3(self.layer2(self.layer1(out)))
         return F.avg_pool2d(out, out.size()[3]).flatten(1)
-
-
-class NormedLinear(nn.Module):
-    """Cosine-normalized linear head used during Stage-1 representation learning."""
-
-    def __init__(self, in_features: int, out_features: int, scale: float = 20.0):
-        super().__init__()
-        self.weight = nn.Parameter(torch.Tensor(out_features, in_features))
-        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
-        self.scale = scale
-
-    def forward(self, x):
-        return self.scale * F.normalize(x, dim=1).mm(F.normalize(self.weight, dim=1).t())
-
-
-class NormFeatLinearHead(nn.Module):
-    """Single-branch linear classifier W * normalize(z) + b used in Stage 2 and inference."""
-
-    def __init__(self, in_features: int, out_features: int):
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(out_features, in_features))
-        self.bias = nn.Parameter(torch.zeros(out_features))
-        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
-
-    def forward(self, x):
-        return F.linear(F.normalize(x, dim=1), self.weight, self.bias)
